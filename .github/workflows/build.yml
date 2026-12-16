@@ -1,0 +1,113 @@
+name: phpspy_build
+
+on:
+  push:
+    branches: [master, actions-build]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runs_on: ubuntu-24.04
+            arch: x86_64
+          - runs_on: ubuntu-24.04-arm
+            arch: arm64
+
+    runs-on: ${{ matrix.runs_on }}
+
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: build
+        run: |
+          make LDFLAGS="-static"
+          file phpspy
+          file phpspy | grep -q "statically linked"
+          ./phpspy -h >/dev/null
+          mkdir -p dist
+          cp phpspy dist/phpspy
+          chmod 755 dist/phpspy
+          tar -czf "phpspy-linux-${{ matrix.arch }}.tar.gz" -C dist phpspy
+
+      - name: upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: phpspy-linux-${{ matrix.arch }}
+          path: phpspy-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: checksum
+        run: |
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS
+
+      - name: upload to release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          body: |
+            phpspy 静态构建，支持 x86_64 / arm64，无动态库依赖。
+
+            ## 使用方法
+
+            ### 1. 解压
+            ```bash
+            tar -xzf phpspy-linux-x86_64.tar.gz
+            ```
+
+            ### 2. 采样
+
+            指定 PID 采集：
+
+            ```bash
+            # 持续采样直到 Ctrl-C，默认 H99
+            ./phpspy -p <pid>
+
+            # 采样指定 PID，限制频率和条数并保存到文件
+            ./phpspy -H10 -l5000 -o trace.out -p <pid>
+            ```
+
+            采样所有 php-fpm 进程：
+
+            ```bash
+            ./phpspy -H5 -T2 -l20000 -o trace.out -P '-x php-fpm'
+            ```
+
+            ### 常用参数
+
+            | 参数 | 含义 | 参数 | 含义 |
+            | --- | --- | --- | --- |
+            | `-p, --pid=<pid>` | 采集指定 PID 的进程 | `-P, --pgrep=<argv>` | 采集匹配 pgrep 参数的多个进程 |
+            | `-H, --rate-hz=<hz>` | 每秒采样次数 | `-l, --limit=<num>` | 最多采样条数 |
+            | `-i, --time-limit-ms=<ms>` | 最多采样时间（毫秒），超时停止 | `-n, --max-depth=<max>` | 从栈顶限制最多保留的帧数 |
+            | `-N, --max-depth-outer=<max>` | 从栈底限制最多保留的帧数 | `-T, --threads=<num>` | `-P` 模式的并发线程数 |
+            | `-o, --output=<path>` | 输出文件路径（默认 stdout） | `-t, --top` | 实时 top 视图 |
+            | `-e, --peek-var=<varspec>` | 查看指定行变量值 | `-D, --peek-pdo` | 查看 PDO SQL 和参数 |
+
+            ### 3. 生成火焰图
+
+            ```bash
+            ./stackcollapse-phpspy.pl < trace.out > stacks.folded
+            ./vendor/flamegraph.pl stacks.folded > flame.svg
+            ```
